@@ -67,8 +67,10 @@ class Live(JupyterMixin, RenderHook):
         redirect_stderr: bool = True,
         vertical_overflow: VerticalOverflowMethod = "ellipsis",
         get_renderable: Optional[Callable[[], RenderableType]] = None,
+        refresh_mode: str = "full",
     ) -> None:
         assert refresh_per_second > 0, "refresh_per_second must be > 0"
+        assert refresh_mode in ("full", "incremental"), 'refresh_mode must be "full" or "incremental"'
         self._renderable = renderable
         self.console = console if console is not None else get_console()
         self._screen = screen
@@ -87,6 +89,7 @@ class Live(JupyterMixin, RenderHook):
 
         self._refresh_thread: Optional[_RefreshThread] = None
         self.refresh_per_second = refresh_per_second
+        self.refresh_mode = refresh_mode
 
         self.vertical_overflow = vertical_overflow
         self._get_renderable = get_renderable
@@ -275,20 +278,59 @@ class Live(JupyterMixin, RenderHook):
                 with self.console:
                     self.console.print(Control())
 
+    def append(self, renderable: "RenderableType") -> None:
+        """Append content to the display without redrawing existing content.
+        
+        This enables smooth incremental updates like `tail -f`.
+        
+        Args:
+            renderable: Content to append.
+        """
+        with self._lock:
+            if isinstance(renderable, str):
+                renderable = self.console.render_str(renderable)
+            self._renderable = renderable
+            self._live_render.set_renderable(self.renderable)
+            if self._nested:
+                if self.console._live_stack:
+                    self.console._live_stack[0].append(renderable)
+                return
+            
+            if self.console.is_terminal and not self.console.is_dumb_terminal:
+                self.console.file.write(
+                    "".join(
+                        segment.text
+                        for segment in self._live_render.render_additional_lines(
+                            self.console, self.console.options
+                        )
+                    )
+                )
+                self.console.file.flush()
+
+    def reset(self) -> None:
+        """Reset the incremental rendering state.
+        
+        Call this when you want to do a full refresh after using append().
+        """
+        with self._lock:
+            self._live_render.reset_line_count()
+
     def process_renderables(
         self, renderables: List[ConsoleRenderable]
     ) -> List[ConsoleRenderable]:
         """Process renderables to restore cursor and display progress."""
         self._live_render.vertical_overflow = self.vertical_overflow
         if self.console.is_interactive:
-            # lock needs acquiring as user can modify live_render renderable at any time unlike in Progress.
             with self._lock:
-                reset = (
-                    Control.home()
-                    if self._alt_screen
-                    else self._live_render.position_cursor()
-                )
-                renderables = [reset, *renderables, self._live_render]
+                if self.refresh_mode == "incremental":
+                    renderables = [*renderables, self._live_render]
+                else:
+                    reset = (
+                        Control.home()
+                        if self._alt_screen
+                        else self._live_render.position_cursor()
+                    )
+                    renderables = [reset, *renderables, self._live_render]
         elif (
             not self._started and not self.transient
         ):  # if it is finished render the final output for files or dumb_terminals

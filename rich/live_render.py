@@ -28,6 +28,7 @@ class LiveRender:
         self.style = style
         self.vertical_overflow = vertical_overflow
         self._shape: Optional[Tuple[int, int]] = None
+        self._last_line_count: int = 0
 
     @property
     def last_render_height(self) -> int:
@@ -82,6 +83,37 @@ class LiveRender:
                 *((ControlType.CURSOR_UP, 1), (ControlType.ERASE_IN_LINE, 2)) * height
             )
         return Control()
+
+    def render_additional_lines(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        """Render only the lines that have been added since the last render.
+        
+        This enables smooth incremental updates like `tail -f`.
+        
+        Args:
+            console: Console instance.
+            options: Console options.
+            
+        Returns:
+            Render result containing only the new lines.
+        """
+        renderable = self.renderable
+        style = console.get_style(self.style)
+        lines = console.render_lines(renderable, options, style=style, pad=False)
+        
+        new_lines = lines[self._last_line_count :]
+        self._last_line_count = len(lines)
+        
+        new_line = Segment.line()
+        for last, line in loop_last(new_lines):
+            yield from line
+            if not last:
+                yield new_line
+
+    def reset_line_count(self) -> None:
+        """Reset the line count for incremental rendering."""
+        self._last_line_count = 0
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
