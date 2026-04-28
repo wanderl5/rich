@@ -185,3 +185,146 @@ def test_live_empty() -> None:
     print(repr(result))
     assert "\n" not in result
     assert result == "\x1b[?25l\r\x1b[2K\x1b[?25h\r"
+
+
+def test_live_incremental_refresh_mode() -> None:
+    """Test incremental refresh mode doesn't throw errors."""
+    console = create_capture_console(width=20, height=10)
+    console.begin_capture()
+    with Live(console=console, auto_refresh=False, refresh_mode="incremental") as live:
+        display = "Step 0\n"
+        live.update(display, refresh=True)
+        display += "Step 1\n"
+        live.update(display, refresh=True)
+    output = console.end_capture()
+    assert "Step 0" in output
+    assert "Step 1" in output
+
+
+def test_live_append_method() -> None:
+    """Test the append method for incremental updates.
+    
+    The append method receives the complete updated content and only outputs
+    the incremental difference (new lines added).
+    """
+    from io import StringIO
+    
+    output_buffer = StringIO()
+    console = Console(
+        width=20,
+        height=10,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+        file=output_buffer,
+    )
+    
+    with Live(console=console, auto_refresh=False) as live:
+        content = "Step 0\n"
+        live.update(content, refresh=True)
+        content += "Step 1\n"
+        live.append(content)
+        content += "Step 2\n"
+        live.append(content)
+    
+    output = output_buffer.getvalue()
+    assert "Step 0" in output
+    assert "Step 1" in output
+    assert "Step 2" in output
+
+
+def test_live_reset_method() -> None:
+    """Test the reset method for incremental rendering.
+    
+    After reset(), subsequent append calls will output from line 0.
+    """
+    from io import StringIO
+    
+    output_buffer = StringIO()
+    console = Console(
+        width=20,
+        height=10,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+        file=output_buffer,
+    )
+    
+    with Live("", console=console, auto_refresh=False) as live:
+        content = "Line 1\n"
+        live.append(content)
+        live.reset()
+        content = "Line A\n"
+        live.append(content)
+    
+    output = output_buffer.getvalue()
+    assert "Line 1" in output
+    assert "Line A" in output
+
+
+def test_table_freeze_columns() -> None:
+    """Test table column freezing for consistent column widths.
+    
+    When columns are frozen, the column widths remain fixed even when new
+    rows with longer content are added. The new content will be truncated.
+    """
+    from rich.table import Table
+    
+    console = create_capture_console(width=40, height=10)
+    console.begin_capture()
+    
+    table = Table()
+    table.add_column("Name")
+    table.add_column("Value")
+    table.add_row("Short", "1")
+    
+    table.freeze_columns(console, console.options)
+    
+    original_widths = table._cached_widths
+    
+    table.add_row("Short2", "2")
+    
+    assert table._cached_widths == original_widths
+    console.print(table)
+    
+    output = console.end_capture()
+    assert "Short" in output
+    assert "2" in output
+
+
+def test_table_incremental_update() -> None:
+    """Test table with incremental updates in Live mode."""
+    from rich.table import Table
+    
+    console = create_capture_console(width=40, height=10)
+    console.begin_capture()
+    
+    table = Table()
+    table.add_column("ID")
+    table.add_column("Name")
+    table.add_row("1", "Item 1")
+    
+    with Live(table, console=console, auto_refresh=False) as live:
+        live.refresh()
+        table.freeze_columns(console, console.options)
+        table.add_row("2", "Item 2")
+        live.refresh()
+        table.add_row("3", "Item 3")
+        live.refresh()
+    
+    output = console.end_capture()
+    assert "Item 1" in output
+    assert "Item 2" in output
+    assert "Item 3" in output
+
+
+def test_invalid_refresh_mode() -> None:
+    """Test that invalid refresh mode raises assertion error."""
+    console = create_capture_console()
+    try:
+        Live(console=console, refresh_mode="invalid")
+        assert False, "Expected assertion error"
+    except AssertionError as e:
+        assert 'refresh_mode must be "full" or "incremental"' in str(e)

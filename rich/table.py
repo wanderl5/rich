@@ -184,6 +184,7 @@ class Table(JupyterMixin):
 
     columns: List[Column]
     rows: List[Row]
+    _cached_widths: Optional[List[int]] = None
 
     def __init__(
         self,
@@ -248,6 +249,8 @@ class Table(JupyterMixin):
             else:
                 header._index = len(self.columns)
                 append_column(header)
+        self._cached_widths: Optional[List[int]] = None
+        self._frozen_columns: bool = False
 
     @classmethod
     def grid(
@@ -472,6 +475,201 @@ class Table(JupyterMixin):
         if self.rows:
             self.rows[-1].end_section = True
 
+    def freeze_columns(self, console: "Console", options: "ConsoleOptions") -> None:
+        """Freeze the column widths based on current content.
+        
+        This prevents column widths from recalculating when new rows are added,
+        enabling smooth incremental rendering in Live mode.
+        
+        Args:
+            console: Console instance.
+            options: Console options.
+        """
+        max_width = options.max_width
+        if self.width is not None:
+            max_width = self.width
+        extra_width = self._extra_width
+        self._cached_widths = self._calculate_column_widths(
+            console, options.update_width(max_width - extra_width)
+        )
+        self._frozen_columns = True
+
+    def unfreeze_columns(self) -> None:
+        """Unfreeze column widths, allowing them to recalculate on next render."""
+        self._cached_widths = None
+        self._frozen_columns = False
+
+    def _render_added_rows(
+        self,
+        console: "Console",
+        options: "ConsoleOptions",
+        start_row: int,
+        widths: List[int],
+    ) -> "RenderResult":
+        """Render only rows from start_row onwards.
+        
+        Used for incremental rendering when adding rows to a table.
+        
+        Args:
+            console: Console instance.
+            options: Console options.
+            start_row: Index of first row to render.
+            widths: Column widths.
+            
+        Returns:
+            Render result for the added rows.
+        """
+        table_style = console.get_style(self.style or "")
+        border_style = table_style + console.get_style(self.border_style or "")
+        
+        _box = (
+            self.box.substitute(
+                options, safe=pick_bool(self.safe_box, console.safe_box)
+            )
+            if self.box
+            else None
+        )
+
+        new_line = Segment.line()
+        columns = self.columns
+        show_edge = self.show_edge
+        show_lines = self.show_lines
+        leading = self.leading
+
+        if _box:
+            box_segments = [
+                (
+                    Segment(_box.head_left, border_style),
+                    Segment(_box.head_right, border_style),
+                    Segment(_box.head_vertical, border_style),
+                ),
+                (
+                    Segment(_box.mid_left, border_style),
+                    Segment(_box.mid_right, border_style),
+                    Segment(_box.mid_vertical, border_style),
+                ),
+                (
+                    Segment(_box.foot_left, border_style),
+                    Segment(_box.foot_right, border_style),
+                    Segment(_box.foot_vertical, border_style),
+                ),
+            ]
+
+        get_row_style = self.get_row_style
+        get_style = console.get_style
+
+        rows_to_render = self.rows[start_row:]
+        total_rows = len(self.rows)
+        
+        _column_cells = (
+            self._get_cells(console, column_index, column)
+            for column_index, column in enumerate(self.columns)
+        )
+        all_cells = list(zip(*_column_cells))
+        
+        header_offset = 1 if self.show_header else 0
+        footer_offset = 1 if self.show_footer else 0
+        
+        for row_idx, row in enumerate(rows_to_render):
+            actual_row_idx = start_row + row_idx
+            cell_idx = header_offset + actual_row_idx
+            
+            if cell_idx >= len(all_cells):
+                break
+            
+            row_cell = all_cells[cell_idx]
+            
+            max_height = 1
+            cells: List[List[List[Segment]]] = []
+            row_style = get_style(get_row_style(console, actual_row_idx))
+            
+            for width, cell, column in zip(widths, row_cell, columns):
+                render_options = options.update(
+                    width=width,
+                    justify=column.justify,
+                    no_wrap=column.no_wrap,
+                    overflow=column.overflow,
+                    height=None,
+                    highlight=column.highlight,
+                )
+                lines = console.render_lines(
+                    cell.renderable,
+                    render_options,
+                    style=get_style(cell.style) + row_style,
+                )
+                max_height = max(max_height, len(lines))
+                cells.append(lines)
+
+            row_height = max(len(cell) for cell in cells)
+
+            def align_cell(
+                cell: List[List[Segment]],
+                vertical: "VerticalAlignMethod",
+                width: int,
+                style: Style,
+            ) -> List[List[Segment]]:
+                if vertical == "top":
+                    return Segment.align_top(cell, width, row_height, style)
+                elif vertical == "middle":
+                    return Segment.align_middle(cell, width, row_height, style)
+                return Segment.align_bottom(cell, width, row_height, style)
+
+            cells[:] = [
+                Segment.set_shape(
+                    align_cell(
+                        cell,
+                        _cell.vertical,
+                        width,
+                        get_style(_cell.style) + row_style,
+                    ),
+                    width,
+                    max_height,
+                )
+                for width, _cell, cell, column in zip(widths, row_cell, cells, columns)
+            ]
+
+            if _box:
+                is_last = actual_row_idx == total_rows - 1
+                left, right, _divider = box_segments[2 if is_last else 1]
+                
+                divider = (
+                    _divider
+                    if _divider.text.strip()
+                    else Segment(
+                        _divider.text, row_style.background_style + _divider.style
+                    )
+                )
+                
+                for line_no in range(max_height):
+                    if show_edge:
+                        yield left
+                    for last_cell, rendered_cell in loop_last(cells):
+                        yield from rendered_cell[line_no]
+                        if not last_cell:
+                            yield divider
+                    if show_edge:
+                        yield right
+                    yield new_line
+            else:
+                for line_no in range(max_height):
+                    for rendered_cell in cells:
+                        yield from rendered_cell[line_no]
+                    yield new_line
+
+            end_section = row.end_section
+            if _box and (show_lines or leading or end_section):
+                if not (actual_row_idx == total_rows - 1):
+                    if leading:
+                        yield Segment(
+                            _box.get_row(widths, "mid", edge=show_edge) * leading,
+                            border_style,
+                        )
+                    else:
+                        yield Segment(
+                            _box.get_row(widths, "row", edge=show_edge), border_style
+                        )
+                    yield new_line
+
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
@@ -485,9 +683,14 @@ class Table(JupyterMixin):
 
         extra_width = self._extra_width
 
-        widths = self._calculate_column_widths(
-            console, options.update_width(max_width - extra_width)
-        )
+        if self._frozen_columns and self._cached_widths is not None:
+            widths = self._cached_widths
+        else:
+            widths = self._calculate_column_widths(
+                console, options.update_width(max_width - extra_width)
+            )
+            if self._frozen_columns:
+                self._cached_widths = widths
         table_width = sum(widths) + extra_width
 
         render_options = options.update(
