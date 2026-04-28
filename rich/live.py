@@ -12,6 +12,7 @@ from .file_proxy import FileProxy
 from .jupyter import JupyterMixin
 from .live_render import LiveRender, VerticalOverflowMethod
 from .screen import Screen
+from .segment import Segment
 from .text import Text
 
 if TYPE_CHECKING:
@@ -68,10 +69,11 @@ class Live(JupyterMixin, RenderHook):
         redirect_stderr: bool = True,
         vertical_overflow: VerticalOverflowMethod = "ellipsis",
         get_renderable: Optional[Callable[[], RenderableType]] = None,
-        refresh_mode: str = "full",
+        refresh_mode: Optional[str] = None,
     ) -> None:
         assert refresh_per_second > 0, "refresh_per_second must be > 0"
-        assert refresh_mode in ("full", "incremental"), 'refresh_mode must be "full" or "incremental"'
+        if refresh_mode is not None:
+            assert refresh_mode in ("full", "incremental"), 'refresh_mode must be "full" or "incremental"'
         self._renderable = renderable
         self.console = console if console is not None else get_console()
         self._screen = screen
@@ -90,7 +92,8 @@ class Live(JupyterMixin, RenderHook):
 
         self._refresh_thread: Optional[_RefreshThread] = None
         self.refresh_per_second = refresh_per_second
-        self.refresh_mode = refresh_mode
+        self._refresh_mode_override = refresh_mode
+        self.refresh_mode = refresh_mode if refresh_mode is not None else "full"
         self._first_render = True
 
         self.vertical_overflow = vertical_overflow
@@ -119,6 +122,8 @@ class Live(JupyterMixin, RenderHook):
         Args:
             refresh (bool, optional): Also refresh. Defaults to False.
         """
+        from .table import Table
+        
         with self._lock:
             if self._started:
                 return
@@ -127,6 +132,10 @@ class Live(JupyterMixin, RenderHook):
             if not self.console.set_live(self):
                 self._nested = True
                 return
+            
+            renderable = self.get_renderable()
+            if self._refresh_mode_override is None and isinstance(renderable, Table):
+                self.refresh_mode = "incremental"
 
             if self._screen:
                 self._alt_screen = self.console.set_alt_screen(True)
@@ -146,6 +155,9 @@ class Live(JupyterMixin, RenderHook):
 
     def stop(self) -> None:
         """Stop live rendering display."""
+        from .table import Table
+        from .segment import Segment
+        
         with self._lock:
             if not self._started:
                 return
@@ -164,7 +176,20 @@ class Live(JupyterMixin, RenderHook):
             with self.console:
                 try:
                     if not self._alt_screen and not self.console.is_jupyter:
-                        if self.refresh_mode != "incremental":
+                        if self.refresh_mode == "incremental":
+                            renderable = self.get_renderable()
+                            if isinstance(renderable, Table) and renderable.box and renderable.show_edge:
+                                table_style = self.console.get_style(renderable.style or "")
+                                border_style = table_style + self.console.get_style(renderable.border_style or "")
+                                _box = renderable.box.substitute(
+                                    self.console.options, 
+                                    safe=renderable.safe_box if renderable.safe_box is not None else self.console.safe_box
+                                )
+                                bottom_border = Segment(_box.get_bottom(renderable._cached_widths or []), border_style)
+                                output = self.console._render_buffer([bottom_border, Segment.line()])
+                                self.console.file.write(output)
+                                self.console.file.flush()
+                        else:
                             self.refresh()
                 finally:
                     self._disable_redirect_io()
@@ -279,8 +304,11 @@ class Live(JupyterMixin, RenderHook):
                         if segments:
                             output = self.console._render_buffer(segments)
                             if output.strip():
-                                self.console.file.write(output)
-                                self.console.file.flush()
+                                if self.console._buffer_index > 0:
+                                    self.console._buffer.extend(segments)
+                                else:
+                                    self.console.file.write(output)
+                                    self.console.file.flush()
                                 self._first_render = False
                     else:
                         segments = list(self._live_render.render_additional_lines(
@@ -289,8 +317,11 @@ class Live(JupyterMixin, RenderHook):
                         if segments:
                             output = self.console._render_buffer(segments)
                             if output.strip():
-                                self.console.file.write(output)
-                                self.console.file.flush()
+                                if self.console._buffer_index > 0:
+                                    self.console._buffer.extend(segments)
+                                else:
+                                    self.console.file.write(output)
+                                    self.console.file.flush()
                 else:
                     with self.console:
                         self.console.print(Control())
@@ -311,20 +342,29 @@ class Live(JupyterMixin, RenderHook):
         with self._lock:
             if isinstance(renderable, str):
                 renderable = self.console.render_str(renderable)
-            self._renderable = renderable
-            self._live_render.set_renderable(self.renderable)
+            
             if self._nested:
                 if self.console._live_stack:
                     self.console._live_stack[0].append(renderable)
                 return
 
             if self.console.is_terminal and not self.console.is_dumb_terminal:
-                segments = list(self._live_render.render_additional_lines(
-                    self.console, self.console.options
-                ))
-                output = "".join(segment.text for segment in segments)
-                self.console.file.write(output)
-                self.console.file.flush()
+                style = self.console.get_style(self._live_render.style)
+                lines = self.console.render_lines(renderable, self.console.options, style=style, pad=False)
+                
+                if lines:
+                    new_line = Segment.line()
+                    segments = []
+                    for line in lines:
+                        segments.extend(line)
+                        segments.append(new_line)
+                    
+                    self._live_render._last_line_count += len(lines)
+                    
+                    output = self.console._render_buffer(segments)
+                    if output.strip():
+                        self.console.file.write(output)
+                        self.console.file.flush()
 
     def reset(self) -> None:
         """Reset the incremental rendering state.
@@ -340,22 +380,17 @@ class Live(JupyterMixin, RenderHook):
     ) -> List[ConsoleRenderable]:
         """Process renderables to restore cursor and display progress."""
         self._live_render.vertical_overflow = self.vertical_overflow
+        if self.refresh_mode == "incremental":
+            return renderables
+        
         if self.console.is_interactive:
             with self._lock:
-                if self.refresh_mode == "incremental":
-                    reset = (
-                        Control.home()
-                        if self._alt_screen
-                        else self._live_render.position_cursor()
-                    )
-                    renderables = [reset, *renderables, self._live_render]
-                else:
-                    reset = (
-                        Control.home()
-                        if self._alt_screen
-                        else self._live_render.position_cursor()
-                    )
-                    renderables = [reset, *renderables, self._live_render]
+                reset = (
+                    Control.home()
+                    if self._alt_screen
+                    else self._live_render.position_cursor()
+                )
+                renderables = [reset, *renderables, self._live_render]
         elif (
             not self._started and not self.transient
         ):

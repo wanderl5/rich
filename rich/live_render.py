@@ -103,11 +103,18 @@ class LiveRender:
         
         renderable = self.renderable
         
-        if isinstance(renderable, Table) and not getattr(renderable, '_frozen_columns', False):
-            renderable.freeze_columns(console, options)
+        if isinstance(renderable, Table):
+            if not getattr(renderable, '_frozen_columns', False):
+                renderable.freeze_columns(console, options)
+            if self._incremental_mode:
+                renderable._incremental_live_mode = True
         
         style = console.get_style(self.style)
         lines = console.render_lines(renderable, options, style=style, pad=False)
+        
+        if isinstance(renderable, Table) and hasattr(renderable, '_incremental_live_mode'):
+            delattr(renderable, '_incremental_live_mode')
+        
         shape = Segment.get_shape(lines)
 
         _, height = shape
