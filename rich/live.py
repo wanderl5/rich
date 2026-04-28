@@ -15,8 +15,7 @@ from .screen import Screen
 from .text import Text
 
 if TYPE_CHECKING:
-    # Can be replaced with `from typing import Self` in Python 3.11+
-    from typing_extensions import Self  # pragma: no cover
+    from typing_extensions import Self
 
 
 class _RefreshThread(Thread):
@@ -52,6 +51,8 @@ class Live(JupyterMixin, RenderHook):
         redirect_stderr (bool, optional): Enable redirection of stderr. Defaults to True.
         vertical_overflow (VerticalOverflowMethod, optional): How to handle renderable when it is too tall for the console. Defaults to "ellipsis".
         get_renderable (Callable[[], RenderableType], optional): Optional callable to get renderable. Defaults to None.
+        refresh_mode (str, optional): Refresh mode, either "full" (default) or "incremental". 
+            In incremental mode, only new content is rendered when updating, enabling smooth tail-like updates.
     """
 
     def __init__(
@@ -90,6 +91,7 @@ class Live(JupyterMixin, RenderHook):
         self._refresh_thread: Optional[_RefreshThread] = None
         self.refresh_per_second = refresh_per_second
         self.refresh_mode = refresh_mode
+        self._first_render = True
 
         self.vertical_overflow = vertical_overflow
         self._get_renderable = get_renderable
@@ -131,14 +133,11 @@ class Live(JupyterMixin, RenderHook):
             self.console.show_cursor(False)
             self._enable_redirect_io()
             self.console.push_render_hook(self)
+            self._live_render.set_incremental_mode(self.refresh_mode == "incremental")
             if refresh:
                 try:
                     self.refresh()
                 except Exception:
-                    # If refresh fails, we want to stop the redirection of sys.stderr,
-                    # so the error stacktrace is properly displayed in the terminal.
-                    # (or, if the code that calls Rich captures the exception and wants to display something,
-                    # let this be displayed in the terminal).
                     self.stop()
                     raise
             if self.auto_refresh:
@@ -160,12 +159,13 @@ class Live(JupyterMixin, RenderHook):
             if self.auto_refresh and self._refresh_thread is not None:
                 self._refresh_thread.stop()
                 self._refresh_thread = None
-            # allow it to fully render on the last even if overflow
+            
             self.vertical_overflow = "visible"
             with self.console:
                 try:
                     if not self._alt_screen and not self.console.is_jupyter:
-                        self.refresh()
+                        if self.refresh_mode != "incremental":
+                            self.refresh()
                 finally:
                     self._disable_redirect_io()
                     self.console.pop_render_hook()
@@ -181,7 +181,7 @@ class Live(JupyterMixin, RenderHook):
                     if self.transient and not self._alt_screen:
                         self.console.control(self._live_render.restore_cursor())
                     if self.ipy_widget is not None and self.transient:
-                        self.ipy_widget.close()  # pragma: no cover
+                        self.ipy_widget.close()
 
     def __enter__(self) -> Self:
         self.start(refresh=self._renderable is not None)
@@ -197,6 +197,8 @@ class Live(JupyterMixin, RenderHook):
 
     def _enable_redirect_io(self) -> None:
         """Enable redirecting of stdout / stderr."""
+        if self.refresh_mode == "incremental":
+            return
         if self.console.is_terminal or self.console.is_jupyter:
             if self._redirect_stdout and not isinstance(sys.stdout, FileProxy):
                 self._restore_stdout = sys.stdout
@@ -224,7 +226,6 @@ class Live(JupyterMixin, RenderHook):
         live_stack = self.console._live_stack
         renderable: RenderableType
         if live_stack and self is live_stack[0]:
-            # The first Live instance will render everything in the Live stack
             renderable = Group(*[live.get_renderable() for live in live_stack])
         else:
             renderable = self.get_renderable()
@@ -247,13 +248,13 @@ class Live(JupyterMixin, RenderHook):
     def refresh(self) -> None:
         """Update the display of the Live Render."""
         with self._lock:
-            self._live_render.set_renderable(self.renderable)
+            self._live_render.set_renderable(self.get_renderable())
             if self._nested:
                 if self.console._live_stack:
                     self.console._live_stack[0].refresh()
                 return
 
-            if self.console.is_jupyter:  # pragma: no cover
+            if self.console.is_jupyter:
                 try:
                     from IPython.display import display
                     from ipywidgets import Output
@@ -270,19 +271,40 @@ class Live(JupyterMixin, RenderHook):
                         self.ipy_widget.clear_output(wait=True)
                         self.console.print(self._live_render.renderable)
             elif self.console.is_terminal and not self.console.is_dumb_terminal:
-                with self.console:
-                    self.console.print(Control())
+                if self.refresh_mode == "incremental":
+                    if self._first_render:
+                        segments = list(self._live_render.__rich_console__(
+                            self.console, self.console.options, update_line_count=True
+                        ))
+                        if segments:
+                            output = self.console._render_buffer(segments)
+                            if output.strip():
+                                self.console.file.write(output)
+                                self.console.file.flush()
+                                self._first_render = False
+                    else:
+                        segments = list(self._live_render.render_additional_lines(
+                            self.console, self.console.options
+                        ))
+                        if segments:
+                            output = self.console._render_buffer(segments)
+                            if output.strip():
+                                self.console.file.write(output)
+                                self.console.file.flush()
+                else:
+                    with self.console:
+                        self.console.print(Control())
             elif (
                 not self._started and not self.transient
-            ):  # if it is finished allow files or dumb-terminals to see final result
+            ):
                 with self.console:
                     self.console.print(Control())
 
     def append(self, renderable: "RenderableType") -> None:
         """Append content to the display without redrawing existing content.
-        
+
         This enables smooth incremental updates like `tail -f`.
-        
+
         Args:
             renderable: Content to append.
         """
@@ -295,25 +317,23 @@ class Live(JupyterMixin, RenderHook):
                 if self.console._live_stack:
                     self.console._live_stack[0].append(renderable)
                 return
-            
+
             if self.console.is_terminal and not self.console.is_dumb_terminal:
-                self.console.file.write(
-                    "".join(
-                        segment.text
-                        for segment in self._live_render.render_additional_lines(
-                            self.console, self.console.options
-                        )
-                    )
-                )
+                segments = list(self._live_render.render_additional_lines(
+                    self.console, self.console.options
+                ))
+                output = "".join(segment.text for segment in segments)
+                self.console.file.write(output)
                 self.console.file.flush()
 
     def reset(self) -> None:
         """Reset the incremental rendering state.
-        
+
         Call this when you want to do a full refresh after using append().
         """
         with self._lock:
             self._live_render.reset_line_count()
+            self._first_render = True
 
     def process_renderables(
         self, renderables: List[ConsoleRenderable]
@@ -323,7 +343,12 @@ class Live(JupyterMixin, RenderHook):
         if self.console.is_interactive:
             with self._lock:
                 if self.refresh_mode == "incremental":
-                    renderables = [*renderables, self._live_render]
+                    reset = (
+                        Control.home()
+                        if self._alt_screen
+                        else self._live_render.position_cursor()
+                    )
+                    renderables = [reset, *renderables, self._live_render]
                 else:
                     reset = (
                         Control.home()
@@ -333,13 +358,13 @@ class Live(JupyterMixin, RenderHook):
                     renderables = [reset, *renderables, self._live_render]
         elif (
             not self._started and not self.transient
-        ):  # if it is finished render the final output for files or dumb_terminals
+        ):
             renderables = [*renderables, self._live_render]
 
         return renderables
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     import random
     import time
     from itertools import cycle

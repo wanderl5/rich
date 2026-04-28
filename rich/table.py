@@ -505,6 +505,7 @@ class Table(JupyterMixin):
         options: "ConsoleOptions",
         start_row: int,
         widths: List[int],
+        show_footer: bool = False,
     ) -> "RenderResult":
         """Render only rows from start_row onwards.
         
@@ -515,6 +516,7 @@ class Table(JupyterMixin):
             options: Console options.
             start_row: Index of first row to render.
             widths: Column widths.
+            show_footer: Whether to show the footer/bottom border.
             
         Returns:
             Render result for the added rows.
@@ -569,6 +571,9 @@ class Table(JupyterMixin):
         
         header_offset = 1 if self.show_header else 0
         footer_offset = 1 if self.show_footer else 0
+        
+        if rows_to_render:
+            yield new_line
         
         for row_idx, row in enumerate(rows_to_render):
             actual_row_idx = start_row + row_idx
@@ -629,7 +634,7 @@ class Table(JupyterMixin):
             ]
 
             if _box:
-                is_last = actual_row_idx == total_rows - 1
+                is_last = show_footer and (actual_row_idx == total_rows - 1)
                 left, right, _divider = box_segments[2 if is_last else 1]
                 
                 divider = (

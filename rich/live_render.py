@@ -29,6 +29,8 @@ class LiveRender:
         self.vertical_overflow = vertical_overflow
         self._shape: Optional[Tuple[int, int]] = None
         self._last_line_count: int = 0
+        self._incremental_mode: bool = False
+        self._last_table_row_count: int = 0
 
     @property
     def last_render_height(self) -> int:
@@ -48,6 +50,16 @@ class LiveRender:
             renderable (RenderableType): Any renderable object, including str.
         """
         self.renderable = renderable
+
+    def set_incremental_mode(self, incremental: bool) -> None:
+        """Set incremental mode.
+        
+        Args:
+            incremental: True for incremental mode, False for full mode.
+        """
+        self._incremental_mode = incremental
+        if not incremental:
+            self._last_line_count = 0
 
     def position_cursor(self) -> Control:
         """Get control codes to move cursor to beginning of live render.
@@ -84,41 +96,16 @@ class LiveRender:
             )
         return Control()
 
-    def render_additional_lines(
-        self, console: Console, options: ConsoleOptions
-    ) -> RenderResult:
-        """Render only the lines that have been added since the last render.
-        
-        This enables smooth incremental updates like `tail -f`.
-        
-        Args:
-            console: Console instance.
-            options: Console options.
-            
-        Returns:
-            Render result containing only the new lines.
-        """
-        renderable = self.renderable
-        style = console.get_style(self.style)
-        lines = console.render_lines(renderable, options, style=style, pad=False)
-        
-        new_lines = lines[self._last_line_count :]
-        self._last_line_count = len(lines)
-        
-        new_line = Segment.line()
-        for last, line in loop_last(new_lines):
-            yield from line
-            if not last:
-                yield new_line
-
-    def reset_line_count(self) -> None:
-        """Reset the line count for incremental rendering."""
-        self._last_line_count = 0
-
     def __rich_console__(
-        self, console: Console, options: ConsoleOptions
+        self, console: Console, options: ConsoleOptions, update_line_count: bool = True
     ) -> RenderResult:
+        from .table import Table
+        
         renderable = self.renderable
+        
+        if isinstance(renderable, Table) and not getattr(renderable, '_frozen_columns', False):
+            renderable.freeze_columns(console, options)
+        
         style = console.get_style(self.style)
         lines = console.render_lines(renderable, options, style=style, pad=False)
         shape = Segment.get_shape(lines)
@@ -140,9 +127,65 @@ class LiveRender:
                 lines.append(list(console.render(overflow_text)))
                 shape = Segment.get_shape(lines)
         self._shape = shape
+        if update_line_count:
+            if len(lines) > 1 and not lines[-1]:
+                self._last_line_count = shape[1] - 1
+            else:
+                self._last_line_count = shape[1]
+            
+            if isinstance(renderable, Table):
+                self._last_table_row_count = len(renderable.rows)
 
         new_line = Segment.line()
         for last, line in loop_last(lines):
             yield from line
             if not last:
                 yield new_line
+
+    def render_additional_lines(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        """Render only the lines that have been added since the last render.
+        
+        This enables smooth incremental updates like `tail -f`.
+        
+        Args:
+            console: Console instance.
+            options: Console options.
+            
+        Returns:
+            Render result containing only the new lines.
+        """
+        from .table import Table
+        
+        renderable = self.renderable
+        style = console.get_style(self.style)
+        
+        if isinstance(renderable, Table) and hasattr(renderable, '_cached_widths') and renderable._cached_widths:
+            start_row = self._last_table_row_count
+            if start_row < len(renderable.rows):
+                yield from renderable._render_added_rows(console, options, start_row, renderable._cached_widths)
+                self._last_table_row_count = len(renderable.rows)
+            return
+        
+        lines = console.render_lines(renderable, options, style=style, pad=False)
+        shape = Segment.get_shape(lines)
+        _, height = shape
+        
+        if self._last_line_count < len(lines):
+            if len(lines) > 1 and not lines[-1]:
+                new_lines = lines[self._last_line_count : -1]
+                self._last_line_count = height - 1
+            else:
+                new_lines = lines[self._last_line_count :]
+                self._last_line_count = height
+            
+            new_line = Segment.line()
+            for last, line in loop_last(new_lines):
+                yield from line
+                if not last:
+                    yield new_line
+
+    def reset_line_count(self) -> None:
+        """Reset the line count for incremental rendering."""
+        self._last_line_count = 0
