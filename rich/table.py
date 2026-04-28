@@ -1138,7 +1138,7 @@ class Table(JupyterMixin):
                         )
                     yield new_line
 
-        if _box and show_edge:
+        if _box and show_edge and not getattr(self, '_incremental_live_mode', False):
             yield _Segment(_box.get_bottom(widths), border_style)
             yield new_line
 
