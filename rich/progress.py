@@ -961,6 +961,9 @@ class Task:
     visible: bool = True
     """bool: Indicates if this task is visible in the progress display."""
 
+    parent_id: Optional[TaskID] = None
+    """Optional[TaskID]: ID of the parent task, or None if this is a top-level task."""
+
     fields: Dict[str, Any] = field(default_factory=dict)
     """dict: Arbitrary fields passed in via Progress.update."""
 
@@ -1072,6 +1075,7 @@ class Progress(JupyterMixin):
         get_time: (Callable, optional): A callable that gets the current time, or None to use Console.get_time. Defaults to None.
         disable (bool, optional): Disable progress display. Defaults to False
         expand (bool, optional): Expand tasks table to fit width. Defaults to False.
+        indent_size (int, optional): Number of spaces to indent child tasks. Defaults to 2.
     """
 
     def __init__(
@@ -1087,6 +1091,7 @@ class Progress(JupyterMixin):
         get_time: Optional[GetTimeCallable] = None,
         disable: bool = False,
         expand: bool = False,
+        indent_size: int = 2,
     ) -> None:
         assert refresh_per_second > 0, "refresh_per_second must be > 0"
         self._lock = RLock()
@@ -1095,6 +1100,7 @@ class Progress(JupyterMixin):
 
         self.disable = disable
         self.expand = expand
+        self.indent_size = indent_size
         self._tasks: Dict[TaskID, Task] = {}
         self._task_index: TaskID = TaskID(0)
         self.live = Live(
@@ -1144,6 +1150,49 @@ class Progress(JupyterMixin):
     @property
     def console(self) -> Console:
         return self.live.console
+
+    def _get_task_level(self, task_id: TaskID) -> int:
+        """Get the nesting level of a task (0 for top-level tasks).
+
+        Args:
+            task_id (TaskID): ID of the task.
+
+        Returns:
+            int: The nesting level (0 for top-level, 1 for first-level children, etc.).
+        """
+        level = 0
+        current_id = task_id
+        with self._lock:
+            while current_id in self._tasks:
+                task = self._tasks[current_id]
+                if task.parent_id is None:
+                    break
+                level += 1
+                current_id = task.parent_id
+        return level
+
+    def _is_parent_finished(self, task_id: TaskID) -> bool:
+        """Check if any parent of the task has finished.
+
+        Args:
+            task_id (TaskID): ID of the task.
+
+        Returns:
+            bool: True if any parent task has finished, False otherwise.
+        """
+        with self._lock:
+            current_id = task_id
+            while current_id in self._tasks:
+                task = self._tasks[current_id]
+                if task.parent_id is None:
+                    break
+                parent_id = task.parent_id
+                if parent_id in self._tasks:
+                    parent_task = self._tasks[parent_id]
+                    if parent_task.finished:
+                        return True
+                current_id = parent_id
+        return False
 
     @property
     def tasks(self) -> List[Task]:
@@ -1559,6 +1608,33 @@ class Progress(JupyterMixin):
         table = self.make_tasks_table(self.tasks)
         yield table
 
+    def _create_indented_task(self, task: Task, level: int) -> Task:
+        """Create a task wrapper with indented description.
+
+        Args:
+            task (Task): The original task.
+            level (int): The nesting level (for indent calculation).
+
+        Returns:
+            Task: A task-like object with indented description.
+        """
+        if level == 0 or self.indent_size <= 0:
+            return task
+
+        indent = " " * (self.indent_size * level)
+
+        class IndentedTask:
+            def __init__(self, original_task: Task, indent_str: str):
+                self._original_task = original_task
+                self._indent_str = indent_str
+
+            def __getattr__(self, name: str):
+                if name == "description":
+                    return self._indent_str + self._original_task.description
+                return getattr(self._original_task, name)
+
+        return IndentedTask(task, indent)  # type: ignore[return-value]
+
     def make_tasks_table(self, tasks: Iterable[Task]) -> Table:
         """Get a table to render the Progress display.
 
@@ -1579,17 +1655,24 @@ class Progress(JupyterMixin):
         table = Table.grid(*table_columns, padding=(0, 1), expand=self.expand)
 
         for task in tasks:
-            if task.visible:
-                table.add_row(
-                    *(
-                        (
-                            column.format(task=task)
-                            if isinstance(column, str)
-                            else column(task)
-                        )
-                        for column in self.columns
+            if not task.visible:
+                continue
+            if self._is_parent_finished(task.id):
+                continue
+
+            level = self._get_task_level(task.id)
+            indented_task = self._create_indented_task(task, level)
+
+            table.add_row(
+                *(
+                    (
+                        column.format(task=indented_task)
+                        if isinstance(column, str)
+                        else column(indented_task)
                     )
+                    for column in self.columns
                 )
+            )
         return table
 
     def __rich__(self) -> RenderableType:
@@ -1604,6 +1687,7 @@ class Progress(JupyterMixin):
         total: Optional[float] = 100.0,
         completed: int = 0,
         visible: bool = True,
+        parent_id: Optional[TaskID] = None,
         **fields: Any,
     ) -> TaskID:
         """Add a new 'task' to the Progress display.
@@ -1616,12 +1700,16 @@ class Progress(JupyterMixin):
                 Set to None to render a pulsing animation. Defaults to 100.
             completed (int, optional): Number of steps completed so far. Defaults to 0.
             visible (bool, optional): Enable display of the task. Defaults to True.
+            parent_id (Optional[TaskID], optional): ID of the parent task, or None if this is a top-level task.
+                Child tasks will be indented under their parent. Defaults to None.
             **fields (str): Additional data fields required for rendering.
 
         Returns:
             TaskID: An ID you can use when calling `update`.
         """
         with self._lock:
+            if parent_id is not None and parent_id not in self._tasks:
+                raise ValueError(f"Parent task {parent_id} does not exist")
             task = Task(
                 self._task_index,
                 description,
@@ -1631,6 +1719,7 @@ class Progress(JupyterMixin):
                 fields=fields,
                 _get_time=self.get_time,
                 _lock=self._lock,
+                parent_id=parent_id,
             )
             self._tasks[self._task_index] = task
             if start:

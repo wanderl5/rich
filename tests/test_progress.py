@@ -684,6 +684,196 @@ def test_task_progress_column_speed() -> None:
     assert speed_text.plain == "8.9×10⁶ it/s"
 
 
+def test_add_task_with_parent_id() -> None:
+    """Test adding child tasks with parent_id parameter."""
+    progress = Progress(auto_refresh=False)
+
+    parent_task = progress.add_task("Parent", total=100)
+    child_task = progress.add_task("Child", total=50, parent_id=parent_task)
+
+    assert progress._tasks[child_task].parent_id == parent_task
+    assert progress._tasks[parent_task].parent_id is None
+
+
+def test_add_task_with_invalid_parent_id() -> None:
+    """Test that adding a task with an invalid parent_id raises ValueError."""
+    progress = Progress(auto_refresh=False)
+
+    with pytest.raises(ValueError, match="Parent task 999 does not exist"):
+        progress.add_task("Child", parent_id=TaskID(999))
+
+
+def test_get_task_level() -> None:
+    """Test _get_task_level calculates correct nesting levels."""
+    progress = Progress(auto_refresh=False)
+
+    task0 = progress.add_task("Level 0")
+    task1 = progress.add_task("Level 1", parent_id=task0)
+    task2 = progress.add_task("Level 2", parent_id=task1)
+
+    assert progress._get_task_level(task0) == 0
+    assert progress._get_task_level(task1) == 1
+    assert progress._get_task_level(task2) == 2
+
+
+def test_is_parent_finished() -> None:
+    """Test _is_parent_finished detects when parent tasks are finished."""
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    progress = Progress(auto_refresh=False, get_time=fake_time)
+
+    parent_task = progress.add_task("Parent", total=100)
+    child_task = progress.add_task("Child", parent_id=parent_task, total=50)
+
+    assert progress._is_parent_finished(child_task) == False
+
+    progress.update(parent_task, completed=100)
+    assert progress._tasks[parent_task].finished == True
+    assert progress._is_parent_finished(child_task) == True
+
+
+def test_nested_tasks_with_multiple_parents() -> None:
+    """Test _is_parent_finished with multiple levels of nesting."""
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    progress = Progress(auto_refresh=False, get_time=fake_time)
+
+    task0 = progress.add_task("Level 0", total=100)
+    task1 = progress.add_task("Level 1", parent_id=task0, total=100)
+    task2 = progress.add_task("Level 2", parent_id=task1, total=100)
+
+    assert progress._is_parent_finished(task2) == False
+
+    progress.update(task0, completed=100)
+    assert progress._is_parent_finished(task1) == True
+    assert progress._is_parent_finished(task2) == True
+
+
+def test_indent_size_configuration() -> None:
+    """Test that indent_size can be configured in Progress constructor."""
+    progress_default = Progress(auto_refresh=False)
+    assert progress_default.indent_size == 2
+
+    progress_custom = Progress(auto_refresh=False, indent_size=4)
+    assert progress_custom.indent_size == 4
+
+    progress_zero = Progress(auto_refresh=False, indent_size=0)
+    assert progress_zero.indent_size == 0
+
+
+def test_task_parent_id_attribute() -> None:
+    """Test that Task dataclass has parent_id attribute with default None."""
+    task = Task(TaskID(1), "test", 100, 20, _get_time=lambda: 1.0)
+    assert task.parent_id is None
+
+    task_with_parent = Task(
+        TaskID(2), "child", 50, 10, _get_time=lambda: 1.0, parent_id=TaskID(1)
+    )
+    assert task_with_parent.parent_id == TaskID(1)
+
+
+def test_child_tasks_hidden_when_parent_finished() -> None:
+    """Test that child tasks are not rendered when parent is finished."""
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        TextColumn("{task.description}"),
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=2,
+    )
+
+    parent_task = progress.add_task("Parent", total=100)
+    child_task = progress.add_task("Child", parent_id=parent_task, total=50)
+
+    table_before = progress.make_tasks_table(progress.tasks)
+    assert table_before.row_count == 2
+
+    progress.update(parent_task, completed=100)
+
+    table_after = progress.make_tasks_table(progress.tasks)
+    assert table_after.row_count == 1
+
+
+def test_indented_task_description() -> None:
+    """Test that child task descriptions are indented."""
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        TextColumn("{task.description}"),
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=2,
+    )
+
+    parent_task = progress.add_task("Parent", total=100)
+    child_task = progress.add_task("Child", parent_id=parent_task, total=50)
+
+    parent_task_obj = progress._tasks[parent_task]
+    child_task_obj = progress._tasks[child_task]
+
+    indented_parent = progress._create_indented_task(parent_task_obj, 0)
+    assert indented_parent.description == "Parent"
+
+    indented_child = progress._create_indented_task(child_task_obj, 1)
+    assert indented_child.description == "  Child"
+
+    indented_child_level2 = progress._create_indented_task(child_task_obj, 2)
+    assert indented_child_level2.description == "    Child"
+
+
 if __name__ == "__main__":
     _render = render_progress()
     print(_render)
