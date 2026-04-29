@@ -110,6 +110,25 @@ class ThemeStack:
         self._entries.pop()
         self.get = self._entries[-1].get
 
+    def set_base_theme(self, theme: Theme, inherit: bool = True) -> None:
+        """Set the base theme, replacing the current base theme.
+        
+        Args:
+            theme (Theme): The new theme to set as base.
+            inherit (bool, optional): Whether to inherit styles from the current base theme.
+                If True, the new theme's styles will be merged on top of the current base.
+                If False, the new theme replaces the base entirely. Defaults to True.
+        """
+        new_base_styles: Dict[str, Style]
+        if inherit:
+            new_base_styles = {**self._entries[0], **theme.styles}
+        else:
+            new_base_styles = theme.styles.copy()
+        
+        self._entries[0] = new_base_styles
+        if len(self._entries) == 1:
+            self.get = self._entries[-1].get
+
 
 if __name__ == "__main__":  # pragma: no cover
     theme = Theme()

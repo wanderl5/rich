@@ -905,6 +905,22 @@ class Console:
         """
         return ThemeContext(self, theme, inherit)
 
+    def set_theme(self, theme: Theme, *, inherit: bool = True) -> None:
+        """Set the base theme, replacing the current base theme permanently.
+
+        Unlike :meth:`push_theme` which pushes a theme on top of the stack
+        (to be popped later), this method replaces the base theme itself.
+        Any themes pushed on top of the stack will remain, but the base
+        theme (at the bottom of the stack) will be replaced.
+
+        Args:
+            theme (Theme): The new theme to set as base.
+            inherit (bool, optional): Whether to inherit styles from the current base theme.
+                If True, the new theme's styles will be merged on top of the current base.
+                If False, the new theme replaces the base entirely. Defaults to True.
+        """
+        self._theme_stack.set_base_theme(theme, inherit=inherit)
+
     @property
     def color_system(self) -> Optional[str]:
         """Get color system string.
