@@ -1,4 +1,4 @@
-from typing import IO, Dict, List, Mapping, Optional
+from typing import IO, Dict, List, Mapping, Optional, Tuple
 
 from .default_styles import DEFAULT_STYLES
 from .style import Style, StyleType
@@ -86,8 +86,24 @@ class ThemeStack:
     """
 
     def __init__(self, theme: Theme) -> None:
-        self._entries: List[Dict[str, Style]] = [theme.styles]
-        self.get = self._entries[-1].get
+        self._entries: List[Tuple[Dict[str, Style], bool]] = [
+            (theme.styles.copy(), False)
+        ]
+        self._merged: List[Dict[str, Style]] = [theme.styles.copy()]
+        self.get = self._merged[-1].get
+
+    def _rebuild_merged(self) -> None:
+        """Rebuild merged entries from raw entries."""
+        self._merged = []
+        for i, (styles, inherit) in enumerate(self._entries):
+            if i == 0:
+                merged = styles.copy()
+            elif inherit:
+                merged = {**self._merged[-1], **styles}
+            else:
+                merged = styles.copy()
+            self._merged.append(merged)
+        self.get = self._merged[-1].get
 
     def push_theme(self, theme: Theme, inherit: bool = True) -> None:
         """Push a theme on the top of the stack.
@@ -96,38 +112,35 @@ class ThemeStack:
             theme (Theme): A Theme instance.
             inherit (boolean, optional): Inherit styles from current top of stack.
         """
-        styles: Dict[str, Style]
-        styles = (
-            {**self._entries[-1], **theme.styles} if inherit else theme.styles.copy()
-        )
-        self._entries.append(styles)
-        self.get = self._entries[-1].get
+        self._entries.append((theme.styles.copy(), inherit))
+        self._rebuild_merged()
 
     def pop_theme(self) -> None:
         """Pop (and discard) the top-most theme."""
         if len(self._entries) == 1:
             raise ThemeStackError("Unable to pop base theme")
         self._entries.pop()
-        self.get = self._entries[-1].get
+        self._rebuild_merged()
 
     def set_base_theme(self, theme: Theme, inherit: bool = True) -> None:
         """Set the base theme, replacing the current base theme.
-        
+
+        When the base theme is replaced, any temporary themes that were pushed
+        with inherit=True will be re-computed based on the new base theme.
+
         Args:
             theme (Theme): The new theme to set as base.
             inherit (bool, optional): Whether to inherit styles from the current base theme.
                 If True, the new theme's styles will be merged on top of the current base.
                 If False, the new theme replaces the base entirely. Defaults to True.
         """
-        new_base_styles: Dict[str, Style]
         if inherit:
-            new_base_styles = {**self._entries[0], **theme.styles}
+            new_base_styles = {**self._entries[0][0], **theme.styles}
         else:
             new_base_styles = theme.styles.copy()
-        
-        self._entries[0] = new_base_styles
-        if len(self._entries) == 1:
-            self.get = self._entries[-1].get
+
+        self._entries[0] = (new_base_styles, False)
+        self._rebuild_merged()
 
 
 if __name__ == "__main__":  # pragma: no cover
