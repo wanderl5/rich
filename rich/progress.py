@@ -1194,6 +1194,47 @@ class Progress(JupyterMixin):
                 current_id = parent_id
         return False
 
+    def _get_children(self, parent_id: TaskID) -> List[TaskID]:
+        """Get all direct child task IDs for a given parent task.
+
+        Args:
+            parent_id (TaskID): ID of the parent task.
+
+        Returns:
+            List[TaskID]: List of child task IDs in the order they were added.
+        """
+        with self._lock:
+            return [
+                task_id
+                for task_id, task in self._tasks.items()
+                if task.parent_id == parent_id
+            ]
+
+    def _get_ordered_tasks(self) -> List[Task]:
+        """Get tasks ordered with children immediately following their parent.
+
+        Returns:
+            List[Task]: Tasks in hierarchical order (parent followed by children).
+        """
+        with self._lock:
+            ordered: List[Task] = []
+            top_level_task_ids = [
+                task_id
+                for task_id, task in self._tasks.items()
+                if task.parent_id is None
+            ]
+
+            def add_task_and_children(task_id: TaskID) -> None:
+                """Recursively add a task and all its children."""
+                ordered.append(self._tasks[task_id])
+                for child_id in self._get_children(task_id):
+                    add_task_and_children(child_id)
+
+            for task_id in top_level_task_ids:
+                add_task_and_children(task_id)
+
+            return ordered
+
     @property
     def tasks(self) -> List[Task]:
         """Get a list of Task instances."""
@@ -1605,7 +1646,7 @@ class Progress(JupyterMixin):
 
     def get_renderables(self) -> Iterable[RenderableType]:
         """Get a number of renderables for the progress display."""
-        table = self.make_tasks_table(self.tasks)
+        table = self.make_tasks_table(self._get_ordered_tasks())
         yield table
 
     def _create_indented_task(self, task: Task, level: int) -> Task:

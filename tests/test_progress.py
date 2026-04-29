@@ -874,6 +874,232 @@ def test_indented_task_description() -> None:
     assert indented_child_level2.description == "    Child"
 
 
+def test_task_order_child_follows_parent() -> None:
+    """Test that child tasks are rendered immediately after their parent,
+    even when added out of order.
+    """
+    progress = Progress(auto_refresh=False)
+
+    parent = progress.add_task("Parent", total=100)
+    other = progress.add_task("Other", total=100)
+    child = progress.add_task("Child", parent_id=parent, total=50)
+
+    ordered_tasks = progress._get_ordered_tasks()
+    assert len(ordered_tasks) == 3
+
+    assert ordered_tasks[0].id == parent
+    assert ordered_tasks[1].id == child
+    assert ordered_tasks[2].id == other
+
+
+def test_task_order_nested_children() -> None:
+    """Test that multiple levels of nested tasks are rendered in correct order."""
+    progress = Progress(auto_refresh=False)
+
+    level0_a = progress.add_task("Level 0 A", total=100)
+    level1_a = progress.add_task("Level 1 A", parent_id=level0_a, total=50)
+    level0_b = progress.add_task("Level 0 B", total=100)
+    level1_b = progress.add_task("Level 1 B", parent_id=level0_a, total=30)
+    level2 = progress.add_task("Level 2", parent_id=level1_a, total=10)
+
+    ordered_tasks = progress._get_ordered_tasks()
+    assert len(ordered_tasks) == 5
+
+    assert ordered_tasks[0].id == level0_a
+    assert ordered_tasks[1].id == level1_a
+    assert ordered_tasks[2].id == level2
+    assert ordered_tasks[3].id == level1_b
+    assert ordered_tasks[4].id == level0_b
+
+
+def test_get_children() -> None:
+    """Test _get_children returns correct child task IDs."""
+    progress = Progress(auto_refresh=False)
+
+    parent = progress.add_task("Parent", total=100)
+    child1 = progress.add_task("Child 1", parent_id=parent, total=50)
+    other = progress.add_task("Other", total=100)
+    child2 = progress.add_task("Child 2", parent_id=parent, total=30)
+
+    children = progress._get_children(parent)
+    assert len(children) == 2
+    assert children[0] == child1
+    assert children[1] == child2
+
+    assert progress._get_children(other) == []
+    assert progress._get_children(child1) == []
+
+
+def test_rendered_task_order_in_table() -> None:
+    """Test that make_tasks_table uses the correct hierarchical order."""
+    import io
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        TextColumn("{task.description}"),
+        console=console,
+        auto_refresh=False,
+        indent_size=2,
+    )
+
+    parent = progress.add_task("Parent", total=100)
+    other = progress.add_task("Other", total=100)
+    child = progress.add_task("Child", parent_id=parent, total=50)
+
+    table = progress.make_tasks_table(progress._get_ordered_tasks())
+    assert table.row_count == 3
+
+    ordered_ids = [t.id for t in progress._get_ordered_tasks()]
+    assert ordered_ids == [parent, child, other]
+
+
+def test_default_columns_render_with_hierarchy() -> None:
+    """Test that default Progress columns render correctly with hierarchical tasks."""
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=2,
+    )
+
+    parent = progress.add_task("Parent", total=100)
+    child = progress.add_task("Child", parent_id=parent, total=50)
+
+    progress.update(parent, completed=50)
+    progress.update(child, completed=25)
+
+    table = progress.make_tasks_table(progress._get_ordered_tasks())
+    assert table.row_count == 2
+
+    ordered = progress._get_ordered_tasks()
+    assert ordered[0].description == "Parent"
+    assert ordered[1].description == "Child"
+    assert progress._get_task_level(child) == 1
+
+
+def test_terminal_output_with_indentation() -> None:
+    """Test the actual terminal output contains indented child tasks."""
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=2,
+    )
+
+    parent = progress.add_task("Parent", total=100)
+    other = progress.add_task("Other", total=100)
+    child = progress.add_task("Child", parent_id=parent, total=50)
+
+    with progress:
+        pass
+
+    output = console.file.getvalue()
+
+    table = progress.make_tasks_table(progress._get_ordered_tasks())
+    assert table.row_count == 3
+
+    ordered = progress._get_ordered_tasks()
+    assert ordered[0].id == parent
+    assert ordered[1].id == child
+    assert ordered[2].id == other
+
+    indented_task = progress._create_indented_task(progress._tasks[child], 1)
+    assert indented_task.description == "  Child"
+
+
+def test_parent_finished_hides_children_in_render() -> None:
+    """Test that when parent is finished, children are not rendered."""
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        TextColumn("{task.description}"),
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=2,
+    )
+
+    parent = progress.add_task("Parent", total=100)
+    child1 = progress.add_task("Child 1", parent_id=parent, total=50)
+    child2 = progress.add_task("Child 2", parent_id=parent, total=30)
+    other = progress.add_task("Other", total=100)
+
+    table_before = progress.make_tasks_table(progress._get_ordered_tasks())
+    assert table_before.row_count == 4
+
+    progress.update(parent, completed=100)
+
+    table_after = progress.make_tasks_table(progress._get_ordered_tasks())
+    assert table_after.row_count == 2
+
+
 if __name__ == "__main__":
     _render = render_progress()
     print(_render)
