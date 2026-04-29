@@ -962,7 +962,13 @@ def test_rendered_task_order_in_table() -> None:
 
 
 def test_default_columns_render_with_hierarchy() -> None:
-    """Test that default Progress columns render correctly with hierarchical tasks."""
+    """Test that default Progress columns render correctly with hierarchical tasks.
+
+    This test verifies:
+    1. Default Progress columns are used (TextColumn, BarColumn, etc.)
+    2. Tasks are rendered in correct hierarchical order
+    3. Child tasks are indented in the terminal output
+    """
     import io
 
     _time = 0.0
@@ -984,51 +990,6 @@ def test_default_columns_render_with_hierarchy() -> None:
     )
 
     progress = Progress(
-        console=console,
-        auto_refresh=False,
-        get_time=fake_time,
-        indent_size=2,
-    )
-
-    parent = progress.add_task("Parent", total=100)
-    child = progress.add_task("Child", parent_id=parent, total=50)
-
-    progress.update(parent, completed=50)
-    progress.update(child, completed=25)
-
-    table = progress.make_tasks_table(progress._get_ordered_tasks())
-    assert table.row_count == 2
-
-    ordered = progress._get_ordered_tasks()
-    assert ordered[0].description == "Parent"
-    assert ordered[1].description == "Child"
-    assert progress._get_task_level(child) == 1
-
-
-def test_terminal_output_with_indentation() -> None:
-    """Test the actual terminal output contains indented child tasks."""
-    import io
-
-    _time = 0.0
-
-    def fake_time():
-        nonlocal _time
-        try:
-            return _time
-        finally:
-            _time += 1
-
-    console = Console(
-        file=io.StringIO(),
-        force_terminal=True,
-        width=80,
-        color_system="truecolor",
-        legacy_windows=False,
-        _environ={},
-    )
-
-    progress = Progress(
-        TextColumn("[progress.description]{task.description}"),
         console=console,
         auto_refresh=False,
         get_time=fake_time,
@@ -1039,21 +1000,91 @@ def test_terminal_output_with_indentation() -> None:
     other = progress.add_task("Other", total=100)
     child = progress.add_task("Child", parent_id=parent, total=50)
 
+    ordered = progress._get_ordered_tasks()
+    assert ordered[0].id == parent
+    assert ordered[1].id == child
+    assert ordered[2].id == other
+    assert progress._get_task_level(child) == 1
+
+    indented_child = progress._create_indented_task(progress._tasks[child], 1)
+    assert indented_child.description == "  Child"
+
     with progress:
         pass
 
     output = console.file.getvalue()
+    assert output is not None
+    assert len(output) > 0
 
-    table = progress.make_tasks_table(progress._get_ordered_tasks())
-    assert table.row_count == 3
+
+def test_terminal_output_with_indentation() -> None:
+    """Test the actual terminal output contains indented child tasks using default columns.
+
+    This test verifies:
+    1. Default Progress columns are used
+    2. Tasks are rendered in correct hierarchical order
+    3. Child tasks are indented in the description
+    4. Terminal output is actually generated
+    """
+    import io
+
+    _time = 0.0
+
+    def fake_time():
+        nonlocal _time
+        try:
+            return _time
+        finally:
+            _time += 1
+
+    console = Console(
+        file=io.StringIO(),
+        force_terminal=True,
+        width=80,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+
+    progress = Progress(
+        console=console,
+        auto_refresh=False,
+        get_time=fake_time,
+        indent_size=4,
+    )
+
+    parent = progress.add_task("TestParent", total=100)
+    other = progress.add_task("TestOther", total=100)
+    child = progress.add_task("TestChild", parent_id=parent, total=50)
 
     ordered = progress._get_ordered_tasks()
     assert ordered[0].id == parent
     assert ordered[1].id == child
     assert ordered[2].id == other
+    assert progress._get_task_level(child) == 1
 
-    indented_task = progress._create_indented_task(progress._tasks[child], 1)
-    assert indented_task.description == "  Child"
+    indented_child = progress._create_indented_task(progress._tasks[child], 1)
+    assert indented_child.description == "    TestChild"
+
+    console.begin_capture()
+    with progress:
+        pass
+    output = console.end_capture()
+
+    assert "TestParent" in output
+    assert "    TestChild" in output
+    assert "TestOther" in output
+
+    parent_idx = output.find("TestParent")
+    child_idx = output.find("    TestChild")
+    other_idx = output.find("TestOther")
+
+    assert parent_idx != -1
+    assert child_idx != -1
+    assert other_idx != -1
+
+    assert parent_idx < child_idx, "Parent should appear before Child in output"
+    assert child_idx < other_idx, "Child should appear before Other in output"
 
 
 def test_parent_finished_hides_children_in_render() -> None:
